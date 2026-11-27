@@ -12,6 +12,8 @@ from sentence_transformers import CrossEncoder
 from rank_bm25 import BM25Okapi
 from groq import Groq
 from langchain_core.documents import Document
+import torch
+print("torch threads:", torch.get_num_threads(), "| cpu count:", os.cpu_count())
 
 load_dotenv()
 
