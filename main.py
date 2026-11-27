@@ -56,19 +56,19 @@ def get_index(video_id):
                 _video_cache.move_to_end(video_id)
                 return _video_cache[video_id]
 
-        try:
+             try:
             t = time.time()
             index = build_video_index(video_id)
             print(f"[timing] built index for {video_id}: {time.time() - t:.1f}s")
+
+            with _cache_lock:
+                _video_cache[video_id] = index
+                _video_cache.move_to_end(video_id)
+                while len(_video_cache) > MAX_CACHED_VIDEOS:
+                    _video_cache.popitem(last=False)
         finally:
             with _cache_lock:
                 _build_locks.pop(video_id, None)
-
-        with _cache_lock:
-            _video_cache[video_id] = index
-            _video_cache.move_to_end(video_id)
-            while len(_video_cache) > MAX_CACHED_VIDEOS:
-                _video_cache.popitem(last=False)
 
         return index
 
