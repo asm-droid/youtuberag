@@ -16,7 +16,37 @@ import torch
 print("torch threads:", torch.get_num_threads(), "| cpu count:", os.cpu_count())
 
 load_dotenv()
+import time
 
+def retrieve_relevant_chunks(question, video_index):
+    chunks = video_index["chunks"]
+    vectorstore = video_index["vectorstore"]
+    bm25 = video_index["bm25"]
+
+    t = time.time()
+    semantic_documents = semantic_search(question, vectorstore, k=25)
+    print(f"[timing] semantic search: {time.time() - t:.1f}s")
+
+    t = time.time()
+    keyword_chunks = keyword_search(question, chunks, bm25, k=25)
+    print(f"[timing] keyword search: {time.time() - t:.1f}s")
+
+    fused_documents = reciprocal_rank_fusion(semantic_documents, keyword_chunks)
+    expanded_documents = add_neighbor_chunks(fused_documents[:15], chunks, neighbor_distance=1)
+    combined_documents = fused_documents[:25] + expanded_documents
+
+    unique_documents, seen_texts = [], set()
+    for document in combined_documents:
+        text = document.page_content.strip()
+        if text and text not in seen_texts:
+            seen_texts.add(text)
+            unique_documents.append(document)
+
+    t = time.time()
+    ranked_documents = rerank_documents(question, unique_documents, top_n=10)
+    print(f"[timing] rerank ({len(unique_documents)} pairs): {time.time() - t:.1f}s")
+
+    return ranked_documents
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 if not GROQ_API_KEY:
