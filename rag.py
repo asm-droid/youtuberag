@@ -18,6 +18,14 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY not found in environment variables.")
 
+# ---- Tunable retrieval settings (smaller = faster, re-test accuracy after changing) ----
+SEMANTIC_K = 20          # candidates from vector search
+KEYWORD_K = 20           # candidates from BM25
+FUSED_KEEP = 10          # top fused results kept
+NEIGHBOR_SEEDS = 6       # how many top results get neighbor chunks added
+RERANK_TOP_N = 8         # final chunks sent to the LLM
+MAX_CONTEXT_CHARS = 12000
+
 
 def extract_video_id(url):
     if not url:
@@ -157,19 +165,26 @@ def build_video_index(video_id):
 
     bm25 = BM25Okapi(tokenized_chunks)
 
+    # Precomputed once per video so neighbor lookup is O(1) per chunk
+    text_to_index = {
+        chunk["text"]: chunk["id"]
+        for chunk in chunks
+    }
+
     return {
         "chunks": chunks,
         "chunk_texts": chunk_texts,
         "vectorstore": vectorstore,
-        "bm25": bm25
+        "bm25": bm25,
+        "text_to_index": text_to_index
     }
 
 
-def semantic_search(question, vectorstore, k=25):
+def semantic_search(question, vectorstore, k=SEMANTIC_K):
     return vectorstore.similarity_search(question, k=k)
 
 
-def keyword_search(question, chunks, bm25, k=25):
+def keyword_search(question, chunks, bm25, k=KEYWORD_K):
     question_tokens = tokenize(question)
     scores = bm25.get_scores(question_tokens)
 
@@ -232,13 +247,9 @@ def reciprocal_rank_fusion(
 def add_neighbor_chunks(
     ranked_documents,
     all_chunks,
+    text_to_index,
     neighbor_distance=1
 ):
-    text_to_index = {
-        chunk["text"]: chunk["id"]
-        for chunk in all_chunks
-    }
-
     selected_indices = set()
 
     for document in ranked_documents:
@@ -268,7 +279,7 @@ def add_neighbor_chunks(
     ]
 
 
-def rerank_documents(question, documents, top_n=10):
+def rerank_documents(question, documents, top_n=RERANK_TOP_N):
     if not documents:
         return []
 
@@ -279,7 +290,7 @@ def rerank_documents(question, documents, top_n=10):
         for document in documents
     ]
 
-    scores = reranker.predict(pairs)
+    scores = reranker.predict(pairs, batch_size=16)
 
     ranked = sorted(
         zip(documents, scores),
@@ -294,19 +305,11 @@ def retrieve_relevant_chunks(question, video_index):
     chunks = video_index["chunks"]
     vectorstore = video_index["vectorstore"]
     bm25 = video_index["bm25"]
+    text_to_index = video_index["text_to_index"]
 
-    semantic_documents = semantic_search(
-        question,
-        vectorstore,
-        k=25
-    )
+    semantic_documents = semantic_search(question, vectorstore)
 
-    keyword_chunks = keyword_search(
-        question,
-        chunks,
-        bm25,
-        k=25
-    )
+    keyword_chunks = keyword_search(question, chunks, bm25)
 
     fused_documents = reciprocal_rank_fusion(
         semantic_documents,
@@ -314,13 +317,14 @@ def retrieve_relevant_chunks(question, video_index):
     )
 
     expanded_documents = add_neighbor_chunks(
-        fused_documents[:15],
+        fused_documents[:NEIGHBOR_SEEDS],
         chunks,
+        text_to_index,
         neighbor_distance=1
     )
 
     combined_documents = (
-        fused_documents[:25] +
+        fused_documents[:FUSED_KEEP] +
         expanded_documents
     )
 
@@ -337,7 +341,7 @@ def retrieve_relevant_chunks(question, video_index):
     ranked_documents = rerank_documents(
         question,
         unique_documents,
-        top_n=10
+        top_n=RERANK_TOP_N
     )
 
     return ranked_documents
@@ -361,7 +365,7 @@ def generate_answer(question, ranked_documents):
             )
 
     context = "\n\n---\n\n".join(context_parts)
-    context = context[:18000]
+    context = context[:MAX_CONTEXT_CHARS]
 
     prompt = f"""
 You are a precise question-answering assistant for YouTube videos.
