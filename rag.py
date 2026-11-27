@@ -1,6 +1,8 @@
 import re
 import os
+import time
 from functools import lru_cache
+
 import requests
 from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -18,13 +20,13 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY not found in environment variables.")
 
-# ---- Tunable retrieval settings (smaller = faster, re-test accuracy after changing) ----
-SEMANTIC_K = 20          # candidates from vector search
-KEYWORD_K = 20           # candidates from BM25
-FUSED_KEEP = 10          # top fused results kept
-NEIGHBOR_SEEDS = 6       # how many top results get neighbor chunks added
-RERANK_TOP_N = 8         # final chunks sent to the LLM
-MAX_CONTEXT_CHARS = 12000
+# ---- Retrieval settings (v1 values, tuned for accuracy) ----
+SEMANTIC_K = 25          # candidates from vector search
+KEYWORD_K = 25           # candidates from BM25
+FUSED_KEEP = 25          # top fused results kept
+NEIGHBOR_SEEDS = 15      # how many top results get neighbor chunks added
+RERANK_TOP_N = 10        # final chunks sent to the LLM
+MAX_CONTEXT_CHARS = 18000
 
 
 def extract_video_id(url):
@@ -55,9 +57,7 @@ def load_embeddings():
 
 @lru_cache(maxsize=1)
 def load_reranker():
-    return CrossEncoder(
-        "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    )
+    return CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 
 
 @lru_cache(maxsize=1)
@@ -86,11 +86,11 @@ def get_transcript(video_id):
     if not response.ok:
         try:
             error_data = response.json()
-            raise Exception(f"FreeTranscriptAPI error: {error_data}")
         except ValueError:
             raise Exception(
                 f"FreeTranscriptAPI error {response.status_code}: {response.text}"
             )
+        raise Exception(f"FreeTranscriptAPI error: {error_data}")
 
     data = response.json()
     transcript_data = data.get("transcript")
@@ -107,7 +107,6 @@ def get_transcript(video_id):
     if not text.strip():
         raise Exception("Transcript is empty.")
 
-    print("Transcript fetched successfully.")
     print("Transcript length:", len(text))
 
     return text
@@ -117,15 +116,7 @@ def create_chunks(text):
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=700,
         chunk_overlap=150,
-        separators=[
-            "\n\n",
-            "\n",
-            ". ",
-            "? ",
-            "! ",
-            " ",
-            ""
-        ]
+        separators=["\n\n", "\n", ". ", "? ", "! ", " ", ""]
     )
 
     documents = splitter.create_documents([text])
@@ -145,25 +136,29 @@ def tokenize(text):
 
 
 def build_video_index(video_id):
+    t = time.perf_counter()
     transcript = get_transcript(video_id)
+    print(f"[timing] transcript fetch: {time.perf_counter() - t:.1f}s")
+
+    t = time.perf_counter()
     chunks = create_chunks(transcript)
 
     if not chunks:
         raise ValueError("No usable transcript chunks found.")
 
     chunk_texts = [chunk["text"] for chunk in chunks]
+    print(f"[timing] chunking: {time.perf_counter() - t:.1f}s ({len(chunks)} chunks)")
 
+    t = time.perf_counter()
     vectorstore = FAISS.from_texts(
         chunk_texts,
         embedding=load_embeddings()
     )
+    print(f"[timing] embedding + FAISS: {time.perf_counter() - t:.1f}s")
 
-    tokenized_chunks = [
-        tokenize(text)
-        for text in chunk_texts
-    ]
-
-    bm25 = BM25Okapi(tokenized_chunks)
+    t = time.perf_counter()
+    bm25 = BM25Okapi([tokenize(text) for text in chunk_texts])
+    print(f"[timing] BM25 build: {time.perf_counter() - t:.1f}s")
 
     # Precomputed once per video so neighbor lookup is O(1) per chunk
     text_to_index = {
@@ -203,18 +198,11 @@ def keyword_search(question, chunks, bm25, k=KEYWORD_K):
     ]
 
 
-def reciprocal_rank_fusion(
-    semantic_documents,
-    keyword_chunks,
-    k=60
-):
+def reciprocal_rank_fusion(semantic_documents, keyword_chunks, k=60):
     scores = {}
     documents = {}
 
-    for rank, document in enumerate(
-        semantic_documents,
-        start=1
-    ):
+    for rank, document in enumerate(semantic_documents, start=1):
         text = document.page_content.strip()
 
         if not text:
@@ -223,10 +211,7 @@ def reciprocal_rank_fusion(
         documents[text] = document
         scores[text] = scores.get(text, 0) + 1 / (k + rank)
 
-    for rank, chunk in enumerate(
-        keyword_chunks,
-        start=1
-    ):
+    for rank, chunk in enumerate(keyword_chunks, start=1):
         text = chunk["text"].strip()
 
         if not text:
@@ -260,15 +245,8 @@ def add_neighbor_chunks(
 
         current_index = text_to_index[text]
 
-        start = max(
-            0,
-            current_index - neighbor_distance
-        )
-
-        end = min(
-            len(all_chunks),
-            current_index + neighbor_distance + 1
-        )
+        start = max(0, current_index - neighbor_distance)
+        end = min(len(all_chunks), current_index + neighbor_distance + 1)
 
         for index in range(start, end):
             selected_indices.add(index)
@@ -290,7 +268,7 @@ def rerank_documents(question, documents, top_n=RERANK_TOP_N):
         for document in documents
     ]
 
-    scores = reranker.predict(pairs, batch_size=16)
+    scores = reranker.predict(pairs)
 
     ranked = sorted(
         zip(documents, scores),
@@ -308,7 +286,6 @@ def retrieve_relevant_chunks(question, video_index):
     text_to_index = video_index["text_to_index"]
 
     semantic_documents = semantic_search(question, vectorstore)
-
     keyword_chunks = keyword_search(question, chunks, bm25)
 
     fused_documents = reciprocal_rank_fusion(
@@ -323,10 +300,7 @@ def retrieve_relevant_chunks(question, video_index):
         neighbor_distance=1
     )
 
-    combined_documents = (
-        fused_documents[:FUSED_KEEP] +
-        expanded_documents
-    )
+    combined_documents = fused_documents[:FUSED_KEEP] + expanded_documents
 
     unique_documents = []
     seen_texts = set()
@@ -338,13 +312,7 @@ def retrieve_relevant_chunks(question, video_index):
             seen_texts.add(text)
             unique_documents.append(document)
 
-    ranked_documents = rerank_documents(
-        question,
-        unique_documents,
-        top_n=RERANK_TOP_N
-    )
-
-    return ranked_documents
+    return rerank_documents(question, unique_documents, top_n=RERANK_TOP_N)
 
 
 def generate_answer(question, ranked_documents):
@@ -353,16 +321,11 @@ def generate_answer(question, ranked_documents):
 
     context_parts = []
 
-    for index, (document, score) in enumerate(
-        ranked_documents,
-        start=1
-    ):
+    for index, (document, score) in enumerate(ranked_documents, start=1):
         text = document.page_content.strip()
 
         if text:
-            context_parts.append(
-                f"[Evidence {index}]\n{text}"
-            )
+            context_parts.append(f"[Evidence {index}]\n{text}")
 
     context = "\n\n---\n\n".join(context_parts)
     context = context[:MAX_CONTEXT_CHARS]
@@ -404,12 +367,7 @@ INSTRUCTIONS:
     try:
         response = load_groq().chat.completions.create(
             model="openai/gpt-oss-120b",
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
+            messages=[{"role": "user", "content": prompt}],
             temperature=0,
             top_p=1,
             seed=42,
@@ -423,12 +381,10 @@ INSTRUCTIONS:
         if not answer:
             return "I couldn't find a clear answer in the video."
 
-        answer = answer.strip()
-
         answer = re.sub(
             r"^\s*\*?(FINAL ANSWER|ANSWER)\s*\*?:\s*",
             "",
-            answer,
+            answer.strip(),
             flags=re.IGNORECASE
         )
 
