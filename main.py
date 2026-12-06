@@ -56,7 +56,7 @@ def get_index(video_id):
                 _video_cache.move_to_end(video_id)
                 return _video_cache[video_id]
 
-             try:
+        try:
             t = time.time()
             index = build_video_index(video_id)
             print(f"[timing] built index for {video_id}: {time.time() - t:.1f}s")
